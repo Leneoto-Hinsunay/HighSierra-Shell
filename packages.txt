@@ -1,0 +1,38 @@
+# Arch Linux official-repository packages (no AUR needed for this phase).
+# Format: <required|optional> <package>   # reason
+required hyprland                  # compositor; >= 0.57 (Lua configuration)
+required quickshell                # desktop shell runtime
+required breeze-icons              # KDE Breeze icon theme: every icon in the shell (Dock, Launchpad, tray, notifications, System Preferences)
+optional kitty                     # default terminal (change in hypr/modules/apps.lua)
+optional wireplumber               # provides wpctl, used by the volume keys
+optional brightnessctl             # brightness keys and System Preferences > Displays
+optional power-profiles-daemon     # System Preferences > Power Management: the Power mode switch, with the profiles the daemon detects on this computer; without it the pane says no power modes were found
+optional ddcutil                   # System Preferences > Displays: real brightness of external monitors (DDC/CI); without it they get software dimming
+optional inter-font                # UI typeface (menu bar and menus; falls back to the system font)
+optional hyprpm                    # builds Hyprland plugins (title bars: scripts/setup-titlebars.sh)
+optional git                       # title bars: build tool
+optional cmake                     # title bars: build tool
+optional meson                     # title bars: build tool
+optional cpio                      # title bars: build tool
+optional gcc                       # title bars: build tool
+optional python-gobject            # global menu bridge (scripts/hs-appmenu); without it apps keep the shell's own menus
+optional python-pillow             # regenerate the wallpaper (scripts/generate-wallpaper.py)
+optional python-numpy              # regenerate the wallpaper
+optional qt6-multimedia-ffmpeg      # video wallpapers (System Preferences > Desktop & Wallpaper); pulls in qt6-multimedia. Without it GIFs and pictures still work
+optional ffmpeg                    # preview pictures of video wallpapers (the videos play without it)
+optional xdg-desktop-portal        # portal service: OBS screen capture, screen sharing, file dialogs
+optional xdg-desktop-portal-hyprland  # portal backend for screen capture / screen sharing (OBS, browsers)
+optional xdg-desktop-portal-gtk    # portal backend for file dialogs (the Hyprland one has none)
+optional pipewire                  # carries the screen-capture stream to OBS and browsers
+optional qt6-wayland               # OBS Studio and other Qt6 applications on Wayland
+optional grim                      # screenshots (keys Print / Shift+Print, scripts/hs-screenshot); Spectacle does not work on Hyprland
+optional slurp                     # screenshots: select an area
+optional wl-clipboard              # screenshots: copy the picture to the clipboard; About This Computer: Copy to Clipboard (the button is hidden without it)
+optional libnotify                 # screenshots: "saved" notification (notify-send)
+optional jq                        # screenshots of the focused window (Super+Print)
+optional pciutils                  # About This Computer: the name of the graphics processor (lspci); without it that row is left out
+optional mesa-utils                # eglinfo/glxinfo: lets scripts/doctor.sh show the OpenGL renderer
+optional hyprlock                  # "Lock Screen" in the system menu (disabled without it)
+optional hyprshutdown              # graceful "Log Out": closes the applications first (without it Log Out ends the session at once)
+optional xdg-utils                 # xdg-open: the Dock's Trash icon and the Finder "Go" menu open folders and trash:/// with your file manager
+
