@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# hs-screenshot: screenshots on Hyprland.
+#   hs-screenshot screen    the whole desktop (all monitors)
+#   hs-screenshot area      drag a rectangle; Esc cancels
+#   hs-screenshot window    the focused window (needs jq)
+#
+# The picture is saved in ~/Pictures/Screenshots (or $HS_SCREENSHOT_DIR) and copied to the
+# clipboard (needs wl-clipboard). A notification confirms it (needs libnotify).
+# Why not Spectacle: it takes pictures through KWin's private API, which Hyprland does not have.
+# Requires grim; area mode also needs slurp. Installed to ~/.local/share/highsierra/bin/hs-screenshot.
+set -u
+
+mode="${1:-area}"
+
+# The Pictures folder: $XDG_PICTURES_DIR when set, else the one in user-dirs.dirs (the usual place
+# of that setting, which programs do not export), else ~/Pictures.
+pictures_dir() {
+    if [ -n "${XDG_PICTURES_DIR:-}" ]; then
+        printf '%s' "$XDG_PICTURES_DIR"
+        return
+    fi
+    local file="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" line path
+    if [ -r "$file" ]; then
+        line="$(grep -E '^[[:space:]]*XDG_PICTURES_DIR=' "$file" | tail -n 1)"
+        path="${line#*=}"
+        path="${path#\"}"
+        path="${path%\"}"
+        path="${path/#\$HOME/$HOME}"
+        # "$HOME" itself means the folder is switched off.
+        if [ -n "$path" ] && [ "$path" != "$HOME" ] && [ "${path#/}" != "$path" ]; then
+            printf '%s' "$path"
+            return
+        fi
+    fi
+    printf '%s' "$HOME/Pictures"
+}
+
+dir="${HS_SCREENSHOT_DIR:-$(pictures_dir)/Screenshots}"
+
+say() { # title, body
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a Screenshot "$1" "${2:-}" 2>/dev/null || true
+    else
+        printf '%s %s\n' "$1" "${2:-}" >&2
+    fi
+}
+
+case "$mode" in
+    screen | area | window) ;;
+    *) echo "usage: hs-screenshot screen|area|window" >&2; exit 2 ;;
+esac
+
+if ! command -v grim >/dev/null 2>&1; then
+    say "Screenshot failed" "grim is not installed: sudo pacman -S grim slurp"
+    exit 1
+fi
+
+# One screenshot at a time: a key that repeats, or a second press while the area is being chosen,
+# must not start a second slurp on top of the first.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/hs-screenshot-$(id -u).lock"
+    flock -n 9 || exit 0
+fi
+
+mkdir -p "$dir" || { say "Screenshot failed" "cannot create $dir"; exit 1; }
+stamp="$(date '+%Y-%m-%d at %H.%M.%S')"
+file="$dir/Screenshot $stamp.png"
+# Two pictures in the same second must not overwrite each other.
+n=2
+while [ -e "$file" ]; do
+    file="$dir/Screenshot $stamp ($n).png"
+    n=$((n + 1))
+done
+
+# A capture that fails must not leave a half-written file behind.
+cleanup() {
+    local status=$?
+    if [ "$status" -ne 0 ]; then
+        rm -f "$file"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+case "$mode" in
+    screen)
+        grim "$file" || { say "Screenshot failed" "grim could not capture the screen"; exit 1; }
+        ;;
+    area)
+        if ! command -v slurp >/dev/null 2>&1; then
+            say "Screenshot failed" "slurp is not installed: sudo pacman -S slurp"
+            exit 1
+        fi
+        region="$(slurp -d)" || exit 0 # Esc: nothing to do
+        grim -g "$region" "$file" || { say "Screenshot failed" "grim could not capture the area"; exit 1; }
+        ;;
+    window)
+        if ! command -v jq >/dev/null 2>&1 || ! command -v hyprctl >/dev/null 2>&1; then
+            say "Screenshot failed" "window mode needs jq: sudo pacman -S jq"
+            exit 1
+        fi
+        region="$(hyprctl -j activewindow | jq -r 'select(.at != null) | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')"
+        [ -n "$region" ] || { say "Screenshot failed" "no focused window"; exit 1; }
+        grim -g "$region" "$file" || { say "Screenshot failed" "grim could not capture the window"; exit 1; }
+        ;;
+    *)
+        echo "usage: hs-screenshot screen|area|window" >&2
+        exit 2
+        ;;
+esac
+
+if command -v wl-copy >/dev/null 2>&1; then
+    wl-copy --type image/png <"$file" 2>/dev/null || true
+fi
+say "Screenshot saved" "$file"

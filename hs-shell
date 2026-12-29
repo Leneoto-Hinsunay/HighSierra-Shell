@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# hs-shell: keeps the HighSierra desktop shell (Quickshell config "highsierra") running.
+#   hs-shell [run]   start the shell and start it again whenever it ends (crash, kill, hang
+#                    recovery). Hyprland runs this at login (hypr/modules/autostart.lua).
+#   hs-shell restart stop the running shell; the supervisor starts a fresh one. When no supervisor
+#                    is running (the shell was started by hand), this becomes the supervisor.
+#   hs-shell stop    stop the supervisor and the shell.
+#
+# Why a supervisor: the menu bar, the Dock and the wallpaper are all drawn by this one process. If
+# it ever crashes the desktop would stay empty until somebody notices and presses the restart key.
+#
+# Safeguards:
+#   * one supervisor per Hyprland session (a lock in $XDG_RUNTIME_DIR); a left-over one from an
+#     earlier session cannot block the next login;
+#   * it ends when Hyprland ends;
+#   * a shell that dies again and again is retried more slowly (1 s, 2 s, 4 s ... 30 s), and it
+#     gives up after 10 quick failures in a row (a broken configuration would otherwise be retried
+#     for ever): fix the problem, then restart with the shortcut (Super+Ctrl+Alt+R);
+#   * the log (~/.local/state/highsierra/shell.log) cannot grow without end;
+#   * a settings file that is valid JSON is copied to shell.json.bak at login, so a settings file
+#     that gets damaged later can be recovered.
+set -u
+
+APP="highsierra"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+CONFIG_DIR="$CONFIG_HOME/highsierra"
+STATE_DIR="$STATE_HOME/highsierra"
+LOG="$STATE_DIR/shell.log"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+SESSION="${HYPRLAND_INSTANCE_SIGNATURE:-nosession}"
+LOCK="$RUNTIME_DIR/highsierra-shell-$(id -u)-$SESSION.lock"
+PIDFILE="$LOCK.pid"
+MAX_LOG_BYTES=$((2 * 1024 * 1024))
+STABLE_SECONDS=30
+MAX_DELAY=30
+MAX_QUICK_FAILURES=10
+
+# The command line of the shell this script manages: "qs -c highsierra", with or without a path
+# in front and extra options. System Preferences (qs -p .../prefs.qml) does not match.
+SHELL_PATTERN="^(/[^ ]*/)?(qs|quickshell)( [^ ]+)* -c $APP( |\$)"
+
+log() { printf '[hs-shell %s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null || true; }
+
+find_qs() {
+    command -v qs 2>/dev/null || command -v quickshell 2>/dev/null || true
+}
+
+# rotate_log force|size
+rotate_log() {
+    [ -f "$LOG" ] || return 0
+    local size
+    size="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
+    if [ "$1" = force ] || [ "$size" -gt "$MAX_LOG_BYTES" ]; then
+        mv -f "$LOG" "$LOG.1" 2>/dev/null || : >"$LOG"
+    fi
+}
+
+backup_settings() {
+    local file="$CONFIG_DIR/shell.json"
+    [ -s "$file" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$file" 2>/dev/null || return 0
+    elif command -v jq >/dev/null 2>&1; then
+        jq empty "$file" >/dev/null 2>&1 || return 0
+    else
+        return 0
+    fi
+    cp -f "$file" "$file.bak" 2>/dev/null || true
+}
+
+# Ask the shell to quit; if it does not (it is hung), end it by force.
+kill_shell() {
+    local qs
+    qs="$(find_qs)"
+    if [ -n "$qs" ]; then
+        timeout 3 "$qs" kill -c "$APP" >/dev/null 2>&1 || true
+    fi
+    sleep 0.4
+    if pgrep -f "$SHELL_PATTERN" >/dev/null 2>&1; then
+        pkill -TERM -f "$SHELL_PATTERN" >/dev/null 2>&1 || true
+        sleep 1
+        pkill -KILL -f "$SHELL_PATTERN" >/dev/null 2>&1 || true
+    fi
+}
+
+# The session is over when the process that started us is gone (Hyprland, when it ran us), or
+# when Hyprland's socket has disappeared.
+session_alive() {
+    kill -0 "$PARENT" 2>/dev/null || return 1
+    if [ "$SESSION" != "nosession" ]; then
+        [ -S "$RUNTIME_DIR/hypr/$SESSION/.socket.sock" ] || return 1
+    fi
+    return 0
+}
+
+supervise() {
+    mkdir -p "$STATE_DIR" "$CONFIG_DIR" 2>/dev/null || true
+
+    exec 9>>"$LOCK"
+    if ! flock -n 9; then
+        exit 0 # another supervisor is running
+    fi
+    echo "$$" >"$PIDFILE" 2>/dev/null || true
+
+    local qs
+    qs="$(find_qs)"
+    if [ -z "$qs" ]; then
+        rotate_log force
+        log "Quickshell (qs) is not installed: sudo pacman -S quickshell"
+        exit 1
+    fi
+
+    PARENT="$PPID"
+    CHILD=""
+    trap 'if [ -n "$CHILD" ]; then kill "$CHILD" 2>/dev/null; fi; rm -f "$PIDFILE"; exit 0' TERM INT HUP
+
+    rotate_log force
+    backup_settings
+    log "supervisor started (pid $$)"
+
+    local delay=1 failures=0 started uptime code
+    while session_alive; do
+        rotate_log size
+        started="$(date +%s)"
+        "$qs" -c "$APP" --no-duplicate >>"$LOG" 2>&1 9>&- &
+        CHILD=$!
+        wait "$CHILD"
+        code=$?
+        CHILD=""
+        uptime=$(($(date +%s) - started))
+
+        session_alive || break
+        if [ "$uptime" -ge "$STABLE_SECONDS" ]; then
+            delay=1
+            failures=0
+        elif [ "$uptime" -le 2 ]; then
+            failures=$((failures + 1))
+            delay=$((delay * 2))
+            [ "$delay" -gt "$MAX_DELAY" ] && delay="$MAX_DELAY"
+        fi
+        if [ "$failures" -ge "$MAX_QUICK_FAILURES" ]; then
+            log "the shell failed to start $failures times in a row (last exit code $code); giving up. Read the lines above, fix the cause, then press Super+Ctrl+Alt+R."
+            break
+        fi
+        log "the shell ended (exit code $code) after ${uptime}s; starting it again in ${delay}s"
+        sleep "$delay"
+    done
+    log "supervisor stops"
+    rm -f "$PIDFILE"
+}
+
+case "${1:-run}" in
+    run)
+        supervise
+        ;;
+    restart)
+        mkdir -p "$STATE_DIR" 2>/dev/null || true
+        log "restart requested"
+        kill_shell
+        exec 9>>"$LOCK"
+        if flock -n 9; then
+            # Nobody supervises: become the supervisor.
+            flock -u 9
+            exec 9>&-
+            exec "$0" run
+        fi
+        ;;
+    stop)
+        # The supervisor first, or it would start the shell again.
+        if [ -r "$PIDFILE" ]; then
+            pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+            if [ -n "$pid" ] && grep -qa "hs-shell" "/proc/$pid/cmdline" 2>/dev/null; then
+                kill -TERM "$pid" 2>/dev/null || true
+            fi
+        fi
+        kill_shell
+        ;;
+    -h | --help)
+        sed -n '2,19p' "$0"
+        ;;
+    *)
+        echo "usage: hs-shell [run|restart|stop]" >&2
+        exit 2
+        ;;
+esac

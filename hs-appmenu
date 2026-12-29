@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""hs-appmenu: global-menu bridge for HighSierra-Shell.
+
+It owns the session-bus name com.canonical.AppMenu.Registrar (the registrar that
+Qt/KDE and GTK "appmenu" modules register their menu bars with), reads the
+registered applications' menus over the com.canonical.dbusmenu protocol and talks
+to the shell in JSON lines.
+
+Windows are matched by the process id of the application that registered its menu:
+the shell reports the focused window's pid, the daemon looks for a registration
+from that pid. Applications that never register (many GTK4, Electron and
+Wayland-only apps) simply have no menu, and the shell shows its own fallback.
+
+Shell -> daemon (stdin, one JSON object per line):
+  {"cmd": "focus", "pid": 1234, "address": "0xabc"}   the focused window changed
+  {"cmd": "refresh"}                                  re-read the current menu
+  {"cmd": "about_to_show", "id": 7}                   an item is about to open
+  {"cmd": "activate", "id": 12}                       an item was clicked
+
+Daemon -> shell (stdout, one JSON object per line):
+  {"event": "ready"}
+  {"event": "unavailable", "reason": "..."}           the daemon cannot run; do not restart
+  {"event": "menu", "address": "0xabc", "available": true, "items": [...]}
+  {"event": "registered" | "unregistered", "pid": 1234}
+  {"event": "error", "message": "..."}
+
+A menu item is {"id", "label", "enabled", "separator", "toggle", "checked",
+"shortcut", "icon", "children"}; "toggle" is null, "checkmark" or "radio".
+
+Requires python-gobject.
+"""
+import json
+import os
+import sys
+import time
+
+try:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+except Exception as exc:  # noqa: BLE001 - any import problem means "cannot run"
+    print(json.dumps({"event": "unavailable", "reason": f"python-gobject is not available: {exc}"}), flush=True)
+    sys.exit(0)
+
+REGISTRAR_NAME = "com.canonical.AppMenu.Registrar"
+REGISTRAR_PATH = "/com/canonical/AppMenu/Registrar"
+DBUSMENU_IFACE = "com.canonical.dbusmenu"
+CALL_TIMEOUT_MS = 2000
+REFRESH_DEBOUNCE_MS = 120
+
+REGISTRAR_XML = """
+<node>
+  <interface name="com.canonical.AppMenu.Registrar">
+    <method name="RegisterWindow">
+      <arg type="u" name="windowId" direction="in"/>
+      <arg type="o" name="menuObjectPath" direction="in"/>
+    </method>
+    <method name="UnregisterWindow">
+      <arg type="u" name="windowId" direction="in"/>
+    </method>
+    <method name="GetMenuForWindow">
+      <arg type="u" name="windowId" direction="in"/>
+      <arg type="s" name="service" direction="out"/>
+      <arg type="o" name="menuObjectPath" direction="out"/>
+    </method>
+    <signal name="WindowRegistered">
+      <arg type="u" name="windowId"/>
+      <arg type="s" name="service"/>
+      <arg type="o" name="menuObjectPath"/>
+    </signal>
+    <signal name="WindowUnregistered">
+      <arg type="u" name="windowId"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+MODIFIER_NAMES = {"Control": "Ctrl", "Primary": "Ctrl", "Secondary": "Shift"}
+
+
+# The longest command line accepted from the shell (they are a few hundred bytes).
+MAX_LINE_BYTES = 1024 * 1024
+
+def emit(obj):
+    try:
+        sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        # The shell that started this daemon is gone and nobody reads what it says: stop at once
+        # instead of running on, with the registrar name taken, for nobody.
+        os._exit(0)
+
+
+def strip_mnemonic(label):
+    """dbusmenu labels mark the accelerator with "_"; "__" is a literal underscore."""
+    out = []
+    i = 0
+    while i < len(label):
+        ch = label[i]
+        if ch == "_":
+            if i + 1 < len(label) and label[i + 1] == "_":
+                out.append("_")
+                i += 2
+                continue
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def format_shortcut(shortcut):
+    """[["Control", "Shift", "s"]] -> "Ctrl+Shift+S"."""
+    if not shortcut or not shortcut[0]:
+        return ""
+    parts = []
+    for token in shortcut[0]:
+        token = MODIFIER_NAMES.get(token, token)
+        parts.append(token.upper() if len(token) == 1 else token)
+    return "+".join(parts)
+
+
+def convert_children(children):
+    items = []
+    for child in children:
+        item = convert_node(child)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def convert_node(node):
+    """(id, properties, children) -> item dict, or None when the item is hidden."""
+    item_id, props, children = node
+    if not props.get("visible", True):
+        return None
+    if props.get("type", "standard") == "separator":
+        return {"id": item_id, "separator": True}
+
+    toggle = props.get("toggle-type") or None
+    if toggle not in ("checkmark", "radio"):
+        toggle = None
+
+    item = {
+        "id": item_id,
+        "label": strip_mnemonic(str(props.get("label", ""))),
+        "enabled": bool(props.get("enabled", True)),
+        "separator": False,
+        "toggle": toggle,
+        "checked": toggle is not None and props.get("toggle-state", 0) == 1,
+        "shortcut": format_shortcut(props.get("shortcut")),
+        "icon": str(props.get("icon-name", "")),
+    }
+    kids = convert_children(children)
+    if kids or props.get("children-display") == "submenu":
+        item["children"] = kids
+    return item
+
+
+class Registration:
+    _serial = 0
+
+    def __init__(self, sender, window_id, path, pid):
+        Registration._serial += 1
+        self.serial = Registration._serial
+        self.sender = sender
+        self.window_id = window_id
+        self.path = path
+        self.pid = pid
+        self.subscriptions = []
+
+
+class Bridge:
+    def __init__(self, loop):
+        self.loop = loop
+        self.connection = None
+        self.registrations = {}  # (sender, window_id) -> Registration
+        self.address = ""
+        self.pid = None
+        self.refresh_source = 0
+        self.stdin_buffer = b""
+
+    # ---- D-Bus registrar ----------------------------------------------------------
+    def on_bus_acquired(self, connection, name):
+        self.connection = connection
+        node = Gio.DBusNodeInfo.new_for_xml(REGISTRAR_XML)
+        connection.register_object(REGISTRAR_PATH, node.interfaces[0], self.on_method_call, None, None)
+        connection.signal_subscribe(
+            "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+            None, Gio.DBusSignalFlags.NONE, self.on_name_owner_changed,
+        )
+
+    def on_name_acquired(self, connection, name):
+        emit({"event": "ready"})
+
+    def on_name_lost(self, connection, name):
+        emit({"event": "unavailable", "reason": f"cannot own {REGISTRAR_NAME}; another global-menu service is running"})
+        self.loop.quit()
+
+    def sender_pid(self, sender):
+        try:
+            reply = self.connection.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)), GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None,
+            )
+            return reply.unpack()[0]
+        except GLib.Error:
+            return None
+
+    def on_method_call(self, connection, sender, object_path, interface_name, method, params, invocation):
+        # Reply first: the client must never wait on our bookkeeping.
+        if method == "RegisterWindow":
+            window_id, menu_path = params.unpack()
+            invocation.return_value(None)
+            self.register(sender, window_id, menu_path)
+        elif method == "UnregisterWindow":
+            (window_id,) = params.unpack()
+            invocation.return_value(None)
+            self.unregister(sender, window_id)
+        elif method == "GetMenuForWindow":
+            (window_id,) = params.unpack()
+            for reg in self.registrations.values():
+                if reg.window_id == window_id:
+                    invocation.return_value(GLib.Variant("(so)", (reg.sender, reg.path)))
+                    return
+            invocation.return_dbus_error("com.canonical.AppMenu.Registrar.Error.NotFound", "unknown window")
+        else:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def on_name_owner_changed(self, connection, sender, path, iface, signal, params):
+        name, _old, new = params.unpack()
+        if new != "":
+            return
+        for key in [k for k, r in self.registrations.items() if r.sender == name]:
+            self.drop(key)
+
+    def register(self, sender, window_id, menu_path):
+        key = (sender, window_id)
+        if key in self.registrations:
+            self.drop(key, notify=False)
+        pid = self.sender_pid(sender)
+        reg = Registration(sender, window_id, menu_path, pid)
+        self.registrations[key] = reg
+        for signal_name in ("LayoutUpdated", "ItemsPropertiesUpdated"):
+            reg.subscriptions.append(self.connection.signal_subscribe(
+                sender, DBUSMENU_IFACE, signal_name, menu_path, None, Gio.DBusSignalFlags.NONE,
+                self.on_menu_signal,
+            ))
+        emit({"event": "registered", "pid": pid})
+        if pid is not None and pid == self.pid:
+            self.publish()
+
+    def unregister(self, sender, window_id):
+        key = (sender, window_id)
+        if key in self.registrations:
+            self.drop(key)
+
+    def drop(self, key, notify=True):
+        reg = self.registrations.pop(key)
+        for sub in reg.subscriptions:
+            self.connection.signal_unsubscribe(sub)
+        if notify:
+            emit({"event": "unregistered", "pid": reg.pid})
+            if reg.pid is not None and reg.pid == self.pid:
+                self.publish()
+
+    def on_menu_signal(self, connection, sender, path, iface, signal, params):
+        current = self.current_registration()
+        if current is None or current.sender != sender:
+            return
+        if self.refresh_source:
+            GLib.source_remove(self.refresh_source)
+        self.refresh_source = GLib.timeout_add(REFRESH_DEBOUNCE_MS, self.on_refresh_timeout)
+
+    def on_refresh_timeout(self):
+        self.refresh_source = 0
+        self.publish()
+        return False
+
+    # ---- current window -----------------------------------------------------------
+    def current_registration(self):
+        if self.pid is None:
+            return None
+        candidates = [r for r in self.registrations.values() if r.pid == self.pid]
+        return max(candidates, key=lambda r: r.serial) if candidates else None
+
+    def publish(self):
+        address = self.address
+        reg = self.current_registration()
+        if reg is None:
+            emit({"event": "menu", "address": address, "available": False, "items": []})
+            return
+        self.connection.call(
+            reg.sender, reg.path, DBUSMENU_IFACE, "GetLayout",
+            GLib.Variant("(iias)", (0, -1, [])), GLib.VariantType("(u(ia{sv}av))"),
+            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None, self.on_layout, (address, reg),
+        )
+
+    def on_layout(self, connection, result, data):
+        address, reg = data
+        try:
+            reply = connection.call_finish(result)
+        except GLib.Error as exc:
+            emit({"event": "error", "message": f"GetLayout failed: {exc.message}"})
+            if address == self.address:
+                emit({"event": "menu", "address": address, "available": False, "items": []})
+            return
+        if address != self.address or self.current_registration() is not reg:
+            return  # focus moved on while the reply was in flight
+        _revision, (_root_id, _props, children) = reply.unpack()
+        emit({"event": "menu", "address": address, "available": True, "items": convert_children(children)})
+
+    # ---- commands from the shell --------------------------------------------------
+    def on_stdin(self, fd, condition):
+        if condition & GLib.IO_IN:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.loop.quit()
+                return False
+            self.stdin_buffer += chunk
+            if len(self.stdin_buffer) > MAX_LINE_BYTES and b"\n" not in self.stdin_buffer:
+                # A "line" that never ends is not a command; do not let it fill the memory.
+                self.stdin_buffer = b""
+                emit({"event": "error", "message": "dropped an overlong line"})
+            while b"\n" in self.stdin_buffer:
+                line, self.stdin_buffer = self.stdin_buffer.split(b"\n", 1)
+                if line.strip():
+                    self.handle_line(line)
+            return True
+        self.loop.quit()
+        return False
+
+    def handle_line(self, line):
+        try:
+            command = json.loads(line)
+            name = command["cmd"]
+        except (ValueError, KeyError, TypeError):
+            emit({"event": "error", "message": "ignored a line that is not a valid command"})
+            return
+
+        if name == "focus":
+            self.pid = command.get("pid") if isinstance(command.get("pid"), int) else None
+            self.address = str(command.get("address", ""))
+            self.publish()
+        elif name == "refresh":
+            self.publish()
+        elif name == "about_to_show":
+            self.about_to_show(command.get("id"))
+        elif name == "activate":
+            self.activate(command.get("id"))
+        else:
+            emit({"event": "error", "message": f"unknown command: {name}"})
+
+    def about_to_show(self, item_id):
+        reg = self.current_registration()
+        if reg is None or not isinstance(item_id, int):
+            return
+        self.connection.call(
+            reg.sender, reg.path, DBUSMENU_IFACE, "AboutToShow",
+            GLib.Variant("(i)", (item_id,)), GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None, self.on_about_to_show, reg,
+        )
+
+    def on_about_to_show(self, connection, result, reg):
+        try:
+            connection.call_finish(result)
+        except GLib.Error as exc:
+            emit({"event": "error", "message": f"AboutToShow failed: {exc.message}"})
+            return
+        # The application may have filled in the submenu: read the layout again.
+        if self.current_registration() is reg:
+            self.publish()
+
+    def activate(self, item_id):
+        reg = self.current_registration()
+        if reg is None or not isinstance(item_id, int):
+            return
+        self.connection.call(
+            reg.sender, reg.path, DBUSMENU_IFACE, "Event",
+            GLib.Variant("(isvu)", (item_id, "clicked", GLib.Variant("i", 0), int(time.time()) & 0xFFFFFFFF)), None,
+            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None, self.on_event_done, None,
+        )
+
+    def on_event_done(self, connection, result, _data):
+        try:
+            connection.call_finish(result)
+        except GLib.Error as exc:
+            emit({"event": "error", "message": f"Event failed: {exc.message}"})
+
+
+def main():
+    loop = GLib.MainLoop()
+    bridge = Bridge(loop)
+    Gio.bus_own_name(
+        Gio.BusType.SESSION, REGISTRAR_NAME, Gio.BusNameOwnerFlags.NONE,
+        bridge.on_bus_acquired, bridge.on_name_acquired, bridge.on_name_lost,
+    )
+    GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, bridge.on_stdin)
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
