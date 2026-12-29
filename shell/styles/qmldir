@@ -1,0 +1,10 @@
+singleton Colors Colors.qml
+singleton Typography Typography.qml
+singleton DesktopTheme DesktopTheme.qml
+singleton MenuTheme MenuTheme.qml
+singleton DockTheme DockTheme.qml
+singleton LaunchpadTheme LaunchpadTheme.qml
+singleton SwitcherTheme SwitcherTheme.qml
+singleton MissionControlTheme MissionControlTheme.qml
+singleton NotificationTheme NotificationTheme.qml
+singleton PrefsTheme PrefsTheme.qml
